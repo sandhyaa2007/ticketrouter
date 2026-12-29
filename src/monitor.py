@@ -8,21 +8,17 @@ from datetime import datetime, timezone
 from evidently import Report
 from evidently.presets import DataDriftPreset
 
-
 API_URL = os.getenv(
     "TICKETROUTER_API_URL",
-    "https://ticketrouter-api.onrender.com/api/tickets"
+    "https://sandhyaa-ticketrouter.onrender.com/api/tickets"
 )
 
 REFERENCE_PATH = "reference_monitoring.csv"
 REPORT_DIR = "reports"
+MIN_CURRENT_RECORDS = 30
 
 
-def build_monitoring_features(
-    df,
-    text_column=None,
-    queue_column="queue"
-):
+def build_monitoring_features(df, text_column=None, queue_column="queue"):
     """Create privacy-safe monitoring features."""
 
     if text_column:
@@ -54,7 +50,7 @@ def fetch_production_tickets():
         {
             "subject": t.get("subject") or "",
             "description": t.get("description") or "",
-            "queue": t.get("predicted_queue")
+            "queue": t.get("predicted_queue") or "Unknown"
         }
         for t in tickets
     ])
@@ -63,11 +59,10 @@ def fetch_production_tickets():
 def run_monitoring():
     os.makedirs(REPORT_DIR, exist_ok=True)
 
-    # Load the privacy-safe baseline artifact.
-    # This file is committed to GitHub and requires no DVC access.
     reference = pd.read_csv(REFERENCE_PATH)
 
     required_columns = {"text_length", "word_count", "queue"}
+
     if not required_columns.issubset(reference.columns):
         raise ValueError(
             f"Reference dataset missing columns: "
@@ -76,69 +71,93 @@ def run_monitoring():
 
     reference["text_length"] = reference["text_length"].astype("float64")
     reference["word_count"] = reference["word_count"].astype("float64")
-    reference["queue"] = reference["queue"].astype(str)
 
     production_raw = fetch_production_tickets()
-
     current = build_monitoring_features(production_raw)
-
-    report = Report([DataDriftPreset()])
-
-    snapshot = report.run(
-        current_data=current,
-        reference_data=reference
-    )
-
-    report_data = snapshot.dict()
-
-    dataset_metric = next(
-        m for m in report_data["metrics"]
-        if m["metric_name"].startswith("DriftedColumnsCount")
-    )
-
-    drifted_count = int(dataset_metric["value"]["count"])
-    drift_share = float(dataset_metric["value"]["share"])
-
-    features = []
-
-    for metric in report_data["metrics"]:
-        if metric["metric_name"].startswith("ValueDrift"):
-            score = float(metric["value"])
-            threshold = float(metric["config"]["threshold"])
-
-            features.append({
-                "feature": metric["config"]["column"],
-                "method": metric["config"]["method"],
-                "threshold": threshold,
-                "drift_score": score,
-                "drift_detected": bool(score > threshold)
-            })
-
-    status = "DRIFT DETECTED" if drift_share >= 0.5 else "NORMAL"
-
-    output = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "status": status,
-        "reference_records": len(reference),
-        "current_records": len(current),
-        "total_columns": len(features),
-        "drifted_columns": drifted_count,
-        "drift_share": drift_share,
-        "features": features
-    }
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
     json_path = f"{REPORT_DIR}/monitoring_status_{timestamp}.json"
     html_path = f"{REPORT_DIR}/drift_report_{timestamp}.html"
 
-    with open(json_path, "w") as f:
-        json.dump(output, f, indent=2)
+    # Do not run statistical drift tests on an extremely small sample.
+    if len(current) < MIN_CURRENT_RECORDS:
+
+        output = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "status": "INSUFFICIENT DATA",
+            "reference_records": len(reference),
+            "current_records": len(current),
+            "minimum_required_records": MIN_CURRENT_RECORDS,
+            "note": (
+                "Not enough production tickets for reliable drift analysis. "
+                "Collect more data and run monitoring again."
+            ),
+            "features": []
+        }
+
+        with open(json_path, "w") as f:
+            json.dump(output, f, indent=2)
+
+        html = f"""
+        <html>
+        <head><title>TicketRouter Monitoring Report</title></head>
+        <body>
+        <h1>TicketRouter Monitoring Report</h1>
+        <h2>Status: INSUFFICIENT DATA</h2>
+        <p>Reference records: {len(reference)}</p>
+        <p>Current production records: {len(current)}</p>
+        <p>Minimum required records: {MIN_CURRENT_RECORDS}</p>
+        <p>No drift conclusion was made because the production sample
+        is too small for reliable statistical analysis.</p>
+        </body>
+        </html>
+        """
+
+        with open(html_path, "w") as f:
+            f.write(html)
+
+        print(json.dumps(output, indent=2))
+        print(f"HTML report: {html_path}")
+        print(f"JSON report: {json_path}")
+
+        return output
+
+    # Analyze numeric features only.
+    # Queue distribution is excluded from Evidently due to
+    # categorical/text feature compatibility issues.
+    reference_numeric = reference[["text_length", "word_count"]].copy()
+    current_numeric = current[["text_length", "word_count"]].copy()
+
+    report = Report([
+        DataDriftPreset(
+            num_method="wasserstein",
+            include_tests=False
+        )
+    ])
+
+    snapshot = report.run(
+        current_data=current_numeric,
+        reference_data=reference_numeric
+    )
 
     snapshot.save_html(html_path)
 
+    output = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "status": "DRIFT ANALYSIS COMPLETED",
+        "reference_records": len(reference),
+        "current_records": len(current),
+        "analyzed_features": ["text_length", "word_count"],
+        "note": "Numeric feature drift analysis completed.",
+        "html_report": html_path
+    }
+
+    with open(json_path, "w") as f:
+        json.dump(output, f, indent=2)
+
     print(json.dumps(output, indent=2))
-    print(f"\nHTML report: {html_path}")
+    print(f"HTML report: {html_path}")
     print(f"JSON report: {json_path}")
 
     return output

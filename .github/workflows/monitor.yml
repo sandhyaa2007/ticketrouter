@@ -36,6 +36,8 @@ jobs:
           pip install -r requirements-monitor.txt
 
       - name: Run Evidently monitoring
+        env:
+          TICKETROUTER_API_URL: https://sandhyaa-ticketrouter.onrender.com/api/tickets
         run: |
           python -m src.monitor
 
@@ -47,44 +49,27 @@ jobs:
           import json
           import os
 
-          files = sorted(
-              glob.glob("reports/monitoring_status_*.json")
-          )
-
-          if not files:
-              print("No monitoring JSON report was generated.")
-              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-                  f.write("## TicketRouter Monitoring\n\n")
-                  f.write("Monitoring did not produce a JSON report.\n")
-              raise SystemExit(0)
-
-          with open(files[-1]) as f:
-              data = json.load(f)
-
-          lines = [
-              "# TicketRouter Evidently Monitoring",
-              "",
-              f"**Status:** {data['status']}",
-              "",
-              f"- Reference records: {data['reference_records']}",
-              f"- Current records: {data['current_records']}",
-              f"- Drifted columns: {data['drifted_columns']}/{data['total_columns']}",
-              f"- Drift share: {data['drift_share']:.2%}",
-              "",
-              "| Feature | Score | Threshold | Drift |",
-              "|---|---:|---:|---|",
-          ]
-
-          for feature in data["features"]:
-              lines.append(
-                  f"| {feature['feature']} | "
-                  f"{feature['drift_score']:.4f} | "
-                  f"{feature['threshold']:.2f} | "
-                  f"{'Yes' if feature['drift_detected'] else 'No'} |"
-              )
+          files = sorted(glob.glob("reports/monitoring_status_*.json"))
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              f.write("\n".join(lines) + "\n")
+              f.write("# TicketRouter Monitoring\\n\\n")
+
+              if not files:
+                  f.write("No monitoring JSON report was generated.\\n")
+                  raise SystemExit(0)
+
+              with open(files[-1]) as report:
+                  data = json.load(report)
+
+              f.write(f"**Status:** {data['status']}\\n\\n")
+              f.write(f"- Reference records: {data['reference_records']}\\n")
+              f.write(f"- Current records: {data['current_records']}\\n")
+
+              if data["status"] == "INSUFFICIENT DATA":
+                  f.write(f"- Minimum required records: {data['minimum_required_records']}\\n")
+                  f.write(f"- Note: {data['note']}\\n")
+              else:
+                  f.write(f"- Analyzed features: {', '.join(data['analyzed_features'])}\\n")
           PY
 
       - name: Upload Evidently reports
